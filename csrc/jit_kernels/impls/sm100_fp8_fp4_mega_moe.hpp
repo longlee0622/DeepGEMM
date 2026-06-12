@@ -26,6 +26,7 @@ public:
         float activation_clamp;
         bool fast_math;
         bool use_fp4_acts;
+        bool use_fp8_combine;
         MegaMoEConfig config;
 
         // Runtime arguments
@@ -72,7 +73,7 @@ static void __instantiate_kernel() {{
         {},
         {},
         {},
-        {}, {}
+        {}, {}, {}
     >);
 }};
 )", args.num_max_tokens_per_rank,
@@ -91,7 +92,8 @@ static void __instantiate_kernel() {{
     to_string(args.activation_clamp),
     args.fast_math ? "true" : "false",
     args.use_fp4_acts ? "true" : "false",
-    /* kUseMxf4Kind (out of scope) */ "false");
+    /* kUseMxf4Kind (out of scope) */ "false",
+    args.use_fp8_combine ? "true" : "false");
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -137,6 +139,11 @@ static void sm100_fp8_fp4_mega_moe(
     // hence the L2 phase's A operand, `l2_acts`) is packed E2M1 (FP4) instead
     // of dense E4M3 (FP8). The L1 input activations stay FP8.
     const bool use_fp4_acts = get_env<int>("DG_USE_FP4_ACTS") != 0;
+
+    // Stream B: when `DG_USE_FP8_COMBINE` is set, the L2 epilogue ships the
+    // combine (second all-to-all) tokens as FP8 E4M3 + per-(token, N=128)
+    // UE8M0 SF over NVLink instead of BF16. Independent of `use_fp4_acts`.
+    const bool use_fp8_combine = get_env<int>("DG_USE_FP8_COMBINE") != 0;
 
     // Heuristics
     const auto config = get_mega_moe_config(
@@ -241,6 +248,7 @@ static void sm100_fp8_fp4_mega_moe(
         .activation_clamp = activation_clamp,
         .fast_math = fast_math,
         .use_fp4_acts = use_fp4_acts,
+        .use_fp8_combine = use_fp8_combine,
         .config = config,
         .y = y.data_ptr(),
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats_ptr,
