@@ -26,10 +26,20 @@ get_symm_buffer_size_for_mega_moe(
     DG_HOST_ASSERT(num_experts % num_ranks == 0);
     DG_HOST_ASSERT(use_fp8_dispatch);
 
+    // Stream A0.0b: under `DG_USE_FP4_ACTS`, each input token's payload is
+    // packed E2M1 (FP4), `hidden / 2` bytes. The returned `x` / `l1_acts`
+    // views are packed int8 of width `hidden / 2`. The *slot stride* stays
+    // `hidden` bytes (FP8-sized, over-allocated) so the symmetric-buffer
+    // offsets — and cross-rank NVLink barrier addresses — are identical for
+    // both paths; only the first `hidden / 2` bytes of each slot are used.
+    const bool host_use_fp4_acts = get_env<int>("DG_USE_FP4_ACTS") != 0;
+    const auto x_dtype = host_use_fp4_acts ? kPackedFP4 : torch::kFloat8_e4m3fn;
+    const int x_inner_cols = host_use_fp4_acts ? hidden / 2 : hidden;
+
     // Workspace bytes
     const auto workspace = layout::Workspace(nullptr, num_ranks, num_experts, num_max_tokens_per_rank, num_topk);
 
-    // Layouts
+    // Layouts (slot strides stay FP8-sized for offset stability across paths)
     const auto fp8_token_layout = layout::Data(hidden);
     const auto bf16_token_layout = layout::Data(hidden * 2);
     const auto fp8_intermediate_token_layout = layout::Data(intermediate_hidden);
@@ -96,8 +106,9 @@ get_symm_buffer_size_for_mega_moe(
     auto slice_input_buffers = [=](const torch::Tensor& buffer) {
         auto x = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(input_token_buffer.base)),
-            {num_max_tokens_per_rank, hidden},
-            torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(buffer.device()));
+            {num_max_tokens_per_rank, x_inner_cols},
+            {hidden, 1},
+            torch::TensorOptions().dtype(x_dtype).device(buffer.device()));
         auto x_sf = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(input_sf_buffer.base)),
             {num_max_tokens_per_rank, hidden / 128},
@@ -112,8 +123,9 @@ get_symm_buffer_size_for_mega_moe(
             torch::TensorOptions().dtype(torch::kFloat32).device(buffer.device()));
         auto l1_acts = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l1_token_buffer.base)),
-            {num_max_pool_tokens, hidden},
-            torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(buffer.device()));
+            {num_max_pool_tokens, x_inner_cols},
+            {hidden, 1},
+            torch::TensorOptions().dtype(x_dtype).device(buffer.device()));
         auto l1_acts_sf = torch::from_blob(
             math::advance_ptr(buffer.data_ptr(), reinterpret_cast<int64_t>(l1_sf_buffer.base)),
             {num_max_padded_sf_pool_tokens, hidden / 128},

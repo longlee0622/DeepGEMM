@@ -204,7 +204,8 @@ static MegaMoEConfig get_mega_moe_config(
     const int& num_ranks, const int& num_experts, const int& num_experts_per_rank,
     const int& num_max_tokens_per_rank, const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
-    const int& num_padded_sf_pool_tokens) {
+    const int& num_padded_sf_pool_tokens,
+    const bool& use_fp4_acts = false) {
 
     // Block config
     const auto [cluster_size, block_m, store_block_m, block_k, num_epilogue_threads] =
@@ -232,8 +233,10 @@ static MegaMoEConfig get_mega_moe_config(
     const int num_non_epilogue_threads = 128;
 
     // Pull: divide token bytes by 2 until <= kPullThreshold
+    // Stream A0.0b: under FP4 acts the per-token footprint is packed E2M1
+    // (`hidden / 2` bytes), so the pull base footprint halves.
     constexpr int kPullThreshold = 4096;
-    int num_bytes_per_pull = hidden;
+    int num_bytes_per_pull = use_fp4_acts ? hidden / 2 : hidden;
     while (num_bytes_per_pull > kPullThreshold) {
         DG_HOST_ASSERT(num_bytes_per_pull % 2 == 0);
         num_bytes_per_pull /= 2;

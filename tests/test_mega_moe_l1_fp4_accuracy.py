@@ -241,11 +241,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     activation_clamp = args.activation_clamp
     assert num_tokens <= num_max_tokens_per_rank
 
-    buffer = deep_gemm.get_symm_buffer_for_mega_moe(
-        group, num_experts,
-        num_max_tokens_per_rank, num_topk,
-        hidden, intermediate_hidden
-    )
+    # NOTE: the symm buffer is allocated per-mode inside `run_once` below,
+    # because the `x` slot layout depends on `DG_USE_FP4_ACTS` (FP8 bytes vs
+    # packed E2M1), which must be set *before* allocation.
 
     # Inputs (BF16) + topk routing
     x_bf16 = torch.randn((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
@@ -260,8 +258,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     cumulative_local_expert_recv_stats = torch.zeros(
         (num_experts_per_rank,), dtype=torch.int, device='cuda')
 
-    # FP8 / FP4 quantizations needed by the kernel
+    # FP8 / FP4 quantizations needed by the kernel. Under `DG_USE_FP4_ACTS=1`
+    # the symm `x` slot is packed E2M1, so the FP4 run must feed FP4-quantized
+    # input into an FP4-allocated buffer (mirrors the production / sentinel path).
     x_fp8 = per_token_cast_to_fp8(x_bf16, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
+    x_fp4 = per_token_cast_to_fp4(x_bf16, use_ue8m0=True, gran_k=32, use_packed_ue8m0=True)
 
     def cast_grouped_weights_to_fp4(bf16_weights):
         num_groups, n, k = bf16_weights.shape
@@ -277,22 +278,43 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     transformed_l1_weights, transformed_l2_weights = \
         deep_gemm.transform_weights_for_mega_moe(l1_weights_fp4, l2_weights_fp4)
 
-    def run_once():
-        buffer.x[:num_tokens].copy_(x_fp8[0])
-        buffer.x_sf[:num_tokens].copy_(x_fp8[1])
-        buffer.topk_idx[:num_tokens].copy_(topk_idx)
-        buffer.topk_weights[:num_tokens].copy_(topk_weights)
-        cumulative_local_expert_recv_stats.zero_()
-        y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
-        deep_gemm.fp8_fp4_mega_moe(
-            y,
-            transformed_l1_weights, transformed_l2_weights,
-            buffer,
-            cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
-            activation_clamp=activation_clamp,
-            fast_math=bool(args.fast_math)
+    def make_buffer_and_run(use_fp4_acts: bool):
+        # The `x`-slot layout is decided at allocation time from the env flag.
+        os.environ['DG_USE_FP4_ACTS'] = '1' if use_fp4_acts else '0'
+        os.environ['DG_COMM_KERNEL_DEBUG'] = '0'  # don't zero buffer between calls
+        buffer = deep_gemm.get_symm_buffer_for_mega_moe(
+            group, num_experts,
+            num_max_tokens_per_rank, num_topk,
+            hidden, intermediate_hidden
         )
-        return y, cumulative_local_expert_recv_stats.clone()
+        x_src = x_fp4 if use_fp4_acts else x_fp8
+
+        def run_once():
+            buffer.x[:num_tokens].copy_(x_src[0])
+            buffer.x_sf[:num_tokens].copy_(x_src[1])
+            buffer.topk_idx[:num_tokens].copy_(topk_idx)
+            buffer.topk_weights[:num_tokens].copy_(topk_weights)
+            cumulative_local_expert_recv_stats.zero_()
+            y = torch.empty((num_tokens, hidden), dtype=torch.bfloat16, device='cuda')
+            deep_gemm.fp8_fp4_mega_moe(
+                y,
+                transformed_l1_weights, transformed_l2_weights,
+                buffer,
+                cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats,
+                activation_clamp=activation_clamp,
+                fast_math=bool(args.fast_math)
+            )
+            return y, cumulative_local_expert_recv_stats.clone()
+
+        _ = run_once()              # warmup
+        torch.cuda.synchronize()
+        y, recv = run_once()        # measured
+        torch.cuda.synchronize()
+        # Snapshot the L1 output (= L2 input) slot before the buffer is freed.
+        l2_acts_snap = buffer.l2_acts.clone()
+        l2_acts_sf_snap = buffer.l2_acts_sf.clone()
+        buffer.destroy()
+        return y, recv, l2_acts_snap, l2_acts_sf_snap
 
     # ---- BF16 reference for L1 SwiGLU output (per token×topk) ----
     bf16_ref = _bf16_reference_l1(
@@ -300,21 +322,9 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # bf16_ref: (num_tokens, num_topk, intermediate_hidden) — only nonzero
     # where topk_idx[t, k] is in this rank's expert range.
 
-    # ---- Run FP8 path ----
-    os.environ['DG_USE_FP4_ACTS'] = '0'
-    os.environ['DG_COMM_KERNEL_DEBUG'] = '0'  # don't zero buffer between calls
-    # First run is a warmup. Stream A0.2 verified FP8-vs-FP8 across two
-    # consecutive runs gives a perfect (rel-MAE = 0) `y` match — the kernel
-    # IS deterministic at the `y` level, so any nonzero FP4-vs-FP8 `y`
-    # delta is a real numerical disagreement, not slot-permutation noise.
-    _ = run_once()
-    torch.cuda.synchronize()
-    y_fp8, recv_stats_fp8 = run_once()
-    torch.cuda.synchronize()
-    y_fp8_a = y_fp8  # keep as alias so the FP8-vs-FP8 baseline below works
-    # Snapshot l2_acts and l2_acts_sf before they get overwritten by next call.
-    l2_acts_fp8 = buffer.l2_acts.clone()
-    l2_acts_sf_fp8 = buffer.l2_acts_sf.clone()
+    # ---- Run FP8 path (FP8-allocated buffer + FP8 input) ----
+    y_fp8, recv_stats_fp8, l2_acts_fp8, l2_acts_sf_fp8 = make_buffer_and_run(use_fp4_acts=False)
+    y_fp8_a = y_fp8  # alias so the FP8-vs-FP8 baseline below is trivially 0
     recv_fp8_list = recv_stats_fp8.cpu().tolist()
     # `recv_stats` is per-expert cumulative — the last element is the running
     # total of tokens routed to this rank's experts (since dispatcher
@@ -322,14 +332,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # take the last value as the slot count.
     total_local_fp8 = int(recv_fp8_list[-1]) if recv_fp8_list else 0
 
-    # ---- Run FP4 path ----
-    os.environ['DG_USE_FP4_ACTS'] = '1'
-    _ = run_once()
-    torch.cuda.synchronize()
-    y_fp4, recv_stats_fp4 = run_once()
-    torch.cuda.synchronize()
-    l2_acts_fp4 = buffer.l2_acts.clone()
-    l2_acts_sf_fp4 = buffer.l2_acts_sf.clone()
+    # ---- Run FP4 path (FP4-allocated buffer + packed-E2M1 input) ----
+    y_fp4, recv_stats_fp4, l2_acts_fp4, l2_acts_sf_fp4 = make_buffer_and_run(use_fp4_acts=True)
     recv_fp4_list = recv_stats_fp4.cpu().tolist()
     total_local_fp4 = int(recv_fp4_list[-1]) if recv_fp4_list else 0
 
@@ -395,7 +399,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # well-defined because the kernel's atomic-based dispatch can permute
     # which (token, topk) lands at which slot between runs. The end-to-end
     # y comparison above is the primary accuracy signal.
-    num_padded_sf_pool_tokens = buffer.l2_acts_sf.size(0)
+    num_padded_sf_pool_tokens = l2_acts_sf_fp8.size(0)
     total_local = total_local_fp8
     if total_local == 0:
         dist_print('No local tokens — skipping L1 byte report', once_in_node=True)
@@ -474,7 +478,6 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print(f'rel-MAE / FP8 mag: {rel_mae:.4f}', once_in_node=True)
 
     dist.barrier()
-    buffer.destroy()
     dist.destroy_process_group()
 
 
