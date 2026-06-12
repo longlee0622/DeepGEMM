@@ -26,6 +26,10 @@ public:
         float activation_clamp;
         bool fast_math;
         bool use_fp4_acts;
+        // Stream A0.5: when set, run kind::mxf4 (K=64 dense) instead of
+        // kind::mxf8f6f4 (K=32 with-padding) for both L1 and L2 mainloops.
+        // Only honored when `use_fp4_acts` is also set.
+        bool use_mxf4_kind;
         bool use_fp8_combine;
         MegaMoEConfig config;
 
@@ -92,7 +96,7 @@ static void __instantiate_kernel() {{
     to_string(args.activation_clamp),
     args.fast_math ? "true" : "false",
     args.use_fp4_acts ? "true" : "false",
-    /* kUseMxf4Kind (out of scope) */ "false",
+    args.use_mxf4_kind ? "true" : "false",
     args.use_fp8_combine ? "true" : "false");
     }
 
@@ -129,7 +133,8 @@ static void sm100_fp8_fp4_mega_moe(
     const int& num_tokens, const int& num_topk,
     const int& hidden, const int& intermediate_hidden,
     const float& activation_clamp,
-    const bool& fast_math
+    const bool& fast_math,
+    const bool& use_mxf4_kind = false
 ) {
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const auto num_experts = num_experts_per_rank * num_ranks;
@@ -149,11 +154,24 @@ static void sm100_fp8_fp4_mega_moe(
     const auto config = get_mega_moe_config(
         num_ranks, num_experts, num_experts_per_rank,
         num_max_tokens_per_rank, num_tokens, num_topk, hidden, intermediate_hidden, num_padded_sf_pool_tokens,
-        use_fp4_acts);
+        use_fp4_acts, use_mxf4_kind);
 
     // Make tensormap
     constexpr int kGranK = 32;
     const int sf_smem_outer_dim = config.block_k / (kGranK * 4);
+    // Stream A0.5: when `use_mxf4_kind` is on, the GEMM-operand TMA descriptors
+    // (l1/l2 acts AND weights) switch from `_ALIGN16B` (FP4 with-padding,
+    // unpacked into smem 1 B/elem) to `_ALIGN8B` (dense FP4, 2 nibbles/byte).
+    // `make_tma_2d_desc(..., fp4_unpacked_smem=false)` selects the dense
+    // descriptor dtype and sets `smem_inner_dim = swizzle_mode * 2`, so we pass
+    // the halved swizzle mode (128 -> 64). The gmem layout is unchanged (the
+    // underlying buffers are still packed FP4 nibbles); only how TMA expands
+    // them into smem changes. SF descriptors and the L1 output map are unchanged.
+    const bool fp4_unpacked = not use_mxf4_kind;
+    const int swizzle_acts = use_mxf4_kind ? config.swizzle_acts_mode / 2
+                                           : config.swizzle_acts_mode;
+    const int swizzle_weights = use_mxf4_kind ? config.swizzle_weights_mode / 2
+                                              : config.swizzle_weights_mode;
     // Stream A0.0b: under FP4 acts, `l1_acts` is already the packed-E2M1
     // (kPackedFP4) int8 view (width `hidden / 2`, slot stride `hidden`). Build
     // the acts map like the weights map (`hidden` element extent, 128B
@@ -163,7 +181,9 @@ static void sm100_fp8_fp4_mega_moe(
                                                      hidden, config.num_max_pool_tokens,
                                                      config.block_k, config.load_block_m,
                                                      static_cast<int>(l1_acts.stride(-2)),
-                                                     config.swizzle_acts_mode);
+                                                     swizzle_acts, /*swizzle_base=*/0,
+                                                     /*allow_tf32=*/false,
+                                                     /*fp4_unpacked_smem=*/fp4_unpacked);
     const auto tensor_map_l1_acts_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l1_acts_sf,
                                                         config.num_padded_sf_pool_tokens, hidden,
                                                         config.sf_block_m, kGranK,
@@ -173,7 +193,9 @@ static void sm100_fp8_fp4_mega_moe(
                                                         hidden, num_experts_per_rank * intermediate_hidden * 2,
                                                         config.block_k, config.load_block_n,
                                                         static_cast<int>(l1_weights.stride(-2)),
-                                                        config.swizzle_weights_mode);
+                                                        swizzle_weights, /*swizzle_base=*/0,
+                                                        /*allow_tf32=*/false,
+                                                        /*fp4_unpacked_smem=*/fp4_unpacked);
     const auto tensor_map_l1_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l1_weights_sf,
                                                            intermediate_hidden * 2, hidden,
                                                            config.block_n, kGranK,
@@ -211,7 +233,9 @@ static void sm100_fp8_fp4_mega_moe(
                            intermediate_hidden, config.num_max_pool_tokens,
                            config.block_k, config.load_block_m,
                            static_cast<int>(l2_acts_packed_fp4.stride(-2)),
-                           config.swizzle_acts_mode)
+                           swizzle_acts, /*swizzle_base=*/0,
+                           /*allow_tf32=*/false,
+                           /*fp4_unpacked_smem=*/fp4_unpacked)
         : make_tma_2d_desc(l2_acts,
                            intermediate_hidden, config.num_max_pool_tokens,
                            config.block_k, config.load_block_m,
@@ -226,7 +250,9 @@ static void sm100_fp8_fp4_mega_moe(
                                                         intermediate_hidden, num_experts_per_rank * hidden,
                                                         config.block_k, config.load_block_n,
                                                         static_cast<int>(l2_weights.stride(-2)),
-                                                        config.swizzle_weights_mode);
+                                                        swizzle_weights, /*swizzle_base=*/0,
+                                                        /*allow_tf32=*/false,
+                                                        /*fp4_unpacked_smem=*/fp4_unpacked);
     const auto tensor_map_l2_weights_sf = make_tma_sf_desc(cute::UMMA::Major::MN, l2_weights_sf,
                                                            hidden, intermediate_hidden,
                                                            config.block_n, kGranK,
@@ -248,6 +274,7 @@ static void sm100_fp8_fp4_mega_moe(
         .activation_clamp = activation_clamp,
         .fast_math = fast_math,
         .use_fp4_acts = use_fp4_acts,
+        .use_mxf4_kind = use_mxf4_kind,
         .use_fp8_combine = use_fp8_combine,
         .config = config,
         .y = y.data_ptr(),

@@ -233,6 +233,15 @@ static void fp8_fp4_mega_moe(
     // Already registered tensors
     const auto [x, x_sf, topk_idx, topk_weights, l1_acts, l1_acts_sf, l2_acts, l2_acts_sf] = slice(sym_buffer);
 
+    // Stream A0.5: when `DG_USE_MXF4_KIND` is set, the L1+L2 mainloops use
+    // `kind::mxf4` (K=64 dense FP4 smem) instead of `kind::mxf8f6f4`. Only
+    // valid alongside FP4 acts (kind::mxf4 accepts only E2M1 inputs). The symm
+    // buffer sizing is unchanged by mxf4 (the symm `x` slot is still packed
+    // E2M1 hidden/2 from FP4 acts).
+    const bool host_use_fp4_acts = get_env<int>("DG_USE_FP4_ACTS") != 0;
+    const bool use_mxf4_kind = get_env<int>("DG_USE_MXF4_KIND") != 0;
+    DG_HOST_ASSERT(not use_mxf4_kind or host_use_fp4_acts);
+
     // Dispatch into different architectures
     if (arch_major == 10) {
         sm100_fp8_fp4_mega_moe(y,
@@ -246,7 +255,8 @@ static void fp8_fp4_mega_moe(
                                num_experts_per_rank,
                                num_tokens, num_topk,
                                hidden, intermediate_hidden,
-                               activation_clamp, fast_math);
+                               activation_clamp, fast_math,
+                               use_mxf4_kind);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
     }

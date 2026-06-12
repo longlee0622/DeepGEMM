@@ -238,15 +238,23 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t UMMA_M = LAYOUT_AD_M * 2;
     constexpr uint32_t UMMA_N = BLOCK_M;  // Swap AB
     constexpr uint32_t UMMA_BLOCK_K = 128;
-    constexpr uint32_t UMMA_K = 32;
+    // Stream A0.5: kind::mxf4 runs K=64 dense per call (vs K=32 for
+    // kind::mxf8f6f4). UMMA_BLOCK_K stays 128 elements; the # of inner MMA
+    // calls per UMMA_BLOCK_K (`UMMA_BLOCK_K / UMMA_K`) halves from 4 to 2.
+    constexpr uint32_t UMMA_K = kUseMxf4Kind ? 64 : 32;
     constexpr uint32_t LOAD_BLOCK_M = BLOCK_M / 2;  // Multicast on A
     constexpr uint32_t LOAD_BLOCK_N = BLOCK_N;
     DG_STATIC_ASSERT(BLOCK_M % 16 == 0, "Invalid block M");
     DG_STATIC_ASSERT(BLOCK_N == LAYOUT_AD_M, "Invalid block N");
 
     // Swizzle configs
-    constexpr uint32_t kSwizzleAMode = 128;
-    constexpr uint32_t kSwizzleBMode = 128;
+    // Stream A0.5: under `kUseMxf4Kind`, A and B smem use the dense FP4
+    // layout (`_ALIGN8B`, 2 nibbles/byte) instead of the with-padding layout
+    // (`_ALIGN16B`, 1 byte per element). Per-K-row byte stride halves:
+    // UMMA_BLOCK_K elements x 0.5 B/elem = UMMA_BLOCK_K / 2 bytes. Swizzle
+    // mode tracks the row-byte width (128 -> 64).
+    constexpr uint32_t kSwizzleAMode = kUseMxf4Kind ? (UMMA_BLOCK_K / 2) : 128;
+    constexpr uint32_t kSwizzleBMode = kUseMxf4Kind ? (UMMA_BLOCK_K / 2) : 128;
     constexpr uint32_t kSwizzleCDMode = 128;
     DG_STATIC_ASSERT(BLOCK_N % kSwizzleCDMode == 0, "Invalid block N");
 
@@ -268,6 +276,13 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     constexpr uint32_t L1_OUT_ROW_BYTES = kUseFp4Acts ? (L1_OUT_BLOCK_N / 2) : L1_OUT_BLOCK_N;
     constexpr uint32_t AMAX_REDUCTION_WARP_BUFFER_SIZE = STORE_BLOCK_M / 2; // float2
 
+    // Stream A0.5: under `kUseMxf4Kind`, dense FP4 smem (2 nibbles/byte)
+    // halves the per-stage A/B *element count* (the element type stays 1 byte).
+    // `sizeof(SharedStorage::smem_a[0])` (used for the descriptor stride and the
+    // TMA expect_tx) auto-tracks this halving. The mxf4 path reinterprets these
+    // buffers as raw `uint8_t*` where it needs byte addresses.
+    static constexpr uint32_t SMEM_A_ELEMS = kUseMxf4Kind ? (LOAD_BLOCK_M * BLOCK_K / 2) : (LOAD_BLOCK_M * BLOCK_K);
+    static constexpr uint32_t SMEM_B_ELEMS = kUseMxf4Kind ? (LOAD_BLOCK_N * BLOCK_K / 2) : (LOAD_BLOCK_N * BLOCK_K);
     struct SharedStorage {
         alignas(kSharedMemoryAlignment) uint32_t expert_token_count[kNumExperts];
         alignas(kSharedMemoryAlignment) uint8_t dispatch_send_buffer[kNumDispatchWarps][kNumBytesPerPull];
@@ -275,8 +290,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             alignas(kSharedMemoryAlignment) cutlass::float_e4m3_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M * L1_OUT_BLOCK_N];
             alignas(kSharedMemoryAlignment) nv_bfloat16 l2[kNumEpilogueWarpgroups][STORE_BLOCK_M * BLOCK_N];
         } smem_d;
-        alignas(kSharedMemoryAlignment) a_dtype_t smem_a[kNumStages][LOAD_BLOCK_M * BLOCK_K];
-        alignas(kSharedMemoryAlignment) b_dtype_t smem_b[kNumStages][LOAD_BLOCK_N * BLOCK_K];
+        alignas(kSharedMemoryAlignment) a_dtype_t smem_a[kNumStages][SMEM_A_ELEMS];
+        alignas(kSharedMemoryAlignment) b_dtype_t smem_b[kNumStages][SMEM_B_ELEMS];
         uint32_t smem_sfa[kNumStages][SF_BLOCK_M * (BLOCK_K / 128)];
         uint32_t smem_sfb[kNumStages][SF_BLOCK_N * (BLOCK_K / 128)];
         float2 amax_reduction[kNumEpilogueWarps][AMAX_REDUCTION_WARP_BUFFER_SIZE];
@@ -774,21 +789,38 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                 // TMA copy tokens and SFA, then arrive at full barrier
                 if (cute::elect_one_sync()) {
-                    tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
-                        tensor_map_a_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_a[stage_idx], k_idx, m_idx, 2);
+                    if constexpr (kUseMxf4Kind) {
+                        // Stream A0.5: dense FP4 smem (`_ALIGN8B`). One
+                        // cluster-multicast TMA call fills the full A stage.
+                        // Bypass `tma::copy` because its `BLOCK_INNER_ATOM =
+                        // kSwizzleMode / sizeof(dtype_t)` math assumes
+                        // >=1-byte elements and would mis-stride sub-byte FP4.
+                        cute::SM100_TMA_2SM_LOAD_2D::copy(
+                            tensor_map_a_ptr,
+                            reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]),
+                            static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL),
+                            reinterpret_cast<uint8_t*>(shared_storage.smem_a[stage_idx]),
+                            k_idx, m_idx);
+                    } else {
+                        tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
+                            tensor_map_a_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_a[stage_idx], k_idx, m_idx, 2);
+                    }
                     tma::copy<SF_BLOCK_M, 1, 0>(
                         tensor_map_sfa_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfa[stage_idx], sfa_m_idx, sfa_k_idx, 2);
                     if (is_leader_cta) {
                         // Stream A0.0b: the A-tokens TMA `expect_tx` counts GMEM
-                        // transaction bytes. Under `kUseFp4Acts` the source is
-                        // packed E2M1 (half the bytes) expanded into the same
-                        // smem footprint (`_ALIGN16B`, 1 B/elem) — so for the
+                        // transaction bytes. Under `kUseFp4Acts` (non-mxf4) the
+                        // source is packed E2M1 (half the bytes) expanded into
+                        // the `_ALIGN16B` smem footprint (1 B/elem) — so for the
                         // 2-CTA multicast the transferred bytes equal
                         // `sizeof(smem_a[0])` (= LOAD_BLOCK_M*BLOCK_K/2 per CTA
-                        // x 2 CTAs), NOT `* 2` as in the dense-FP8 path. (The B
-                        // weights load already uses the x1 form for the same
-                        // reason.) The SFA term is unchanged (UE8M0, gran_k=32).
-                        constexpr uint32_t kExpectATokenBytes = kUseFp4Acts
+                        // x 2 CTAs), NOT `* 2` as in the dense-FP8 path.
+                        // Stream A0.5: under mxf4, smem A is dense FP4
+                        // (`sizeof(smem_a[0])` already halved to the per-CTA
+                        // source bytes), so the 2-CTA multicast transfers
+                        // `sizeof(smem_a[0]) * 2` — same `* 2` as the dense-FP8
+                        // path. The SFA term is unchanged (UE8M0, gran_k=32).
+                        constexpr uint32_t kExpectATokenBytes = (kUseFp4Acts and not kUseMxf4Kind)
                             ? sizeof(SharedStorage::smem_a[0])
                             : sizeof(SharedStorage::smem_a[0]) * 2;
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(kExpectATokenBytes + sizeof(SharedStorage::smem_sfa[0]) * 2);
@@ -829,12 +861,33 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                 // TMA copy weights with SF
                 if (cute::elect_one_sync()) {
-                    tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
-                        tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
+                    if constexpr (kUseMxf4Kind) {
+                        // Stream A0.5: dense FP4 smem; one cluster-multicast
+                        // TMA call covers the full B stage. See A-side comment.
+                        cute::SM100_TMA_2SM_LOAD_2D::copy(
+                            tensor_map_b_ptr,
+                            reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]),
+                            static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL),
+                            reinterpret_cast<uint8_t*>(shared_storage.smem_b[stage_idx]),
+                            k_idx, n_idx);
+                    } else {
+                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
+                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
+                    }
                     tma::copy<BLOCK_N, 1, 0>(
                         tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
                     if (is_leader_cta) {
-                        shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(sizeof(SharedStorage::smem_b[0]) + sizeof(SharedStorage::smem_sfb[0]) * 2);
+                        // Stream A0.5: under mxf4, dense FP4 smem B halves
+                        // `sizeof(smem_b[0])` to the per-CTA source bytes, so the
+                        // 2-CTA broadcast transfers `* 2`. The existing FP4
+                        // unpacksmem path uses `* 1` because `sizeof(smem_b[0])`
+                        // there already equals source-bytes-summed (b_dtype_t is
+                        // 1 byte / 2 nibbles → smem footprint == per-CTA source ×2
+                        // coincidentally aliased). The SFB term is unchanged.
+                        constexpr uint32_t kExpectBWeightBytes = kUseMxf4Kind
+                            ? sizeof(SharedStorage::smem_b[0]) * 2
+                            : sizeof(SharedStorage::smem_b[0]);
+                        shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(kExpectBWeightBytes + sizeof(SharedStorage::smem_sfb[0]) * 2);
                     } else {
                         shared_storage.full_barriers[stage_idx].arrive(0u);
                     }
@@ -860,16 +913,38 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             // field is E2M1 (not E4M3). All other fields (block-scale shape,
             // UMMA M/N/K, K-major) are unchanged. The smem layout descriptors
             // don't change because both dtypes have `sizeof == 1`.
+            // Stream A0.5: under `kUseMxf4Kind`, the descriptor's a/b_format
+            // fields must encode E2M1 as `MXF4Format::E2M1`, NOT
+            // `MXF8F6F4Format::E2M1`. CUTLASS picks the enum via
+            // `to_UMMAFormat<T>()`: `cute::float_e2m1_t` (dense) -> MXF4,
+            // `float_e2m1_unpacksmem_t` -> MXF8F6F4. Wrong encoding launches
+            // but faults on the first MMA. Both A and B are E2M1 here.
+            using fp4_idesc_dtype_t = cute::conditional_t<
+                kUseMxf4Kind, cute::float_e2m1_t, b_dtype_t>;
+            using fp4_idesc_a_dtype_t = cute::conditional_t<
+                kUseMxf4Kind, cute::float_e2m1_t, l1_a_dtype_t>;
             auto instr_desc_fp4 = cute::UMMA::make_instr_desc_block_scaled<
-                b_dtype_t, l1_a_dtype_t, float, cutlass::float_ue8m0_t,
+                fp4_idesc_dtype_t, fp4_idesc_a_dtype_t, float, cutlass::float_ue8m0_t,
                 UMMA_M, UMMA_N,
                 cute::UMMA::Major::K, cute::UMMA::Major::K
             >();
             auto sf_desc = mma::sm100::make_sf_desc(nullptr);
 
             DG_STATIC_ASSERT(kNumStages <= 32, "Too many stages");
-            auto a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, UMMA_BLOCK_K, kSwizzleAMode>(shared_storage.smem_a[0], 0, 0);
-            auto b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, UMMA_BLOCK_K, kSwizzleBMode>(shared_storage.smem_b[0], 0, 0);
+            // Stream A0.5: under mxf4, smem A/B carry dense FP4 (2 nibbles/byte).
+            // `make_umma_desc` asserts `kSwizzleMode == BLOCK_K * sizeof(dtype_t)`,
+            // so pass `UMMA_BLOCK_K / 2` (the byte count) with `dtype_t = uint8_t`
+            // for the correct byte-stride math, reinterpreting the smem to bytes.
+            cute::UMMA::SmemDescriptor a_desc, b_desc;
+            if constexpr (kUseMxf4Kind) {
+                a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, UMMA_BLOCK_K / 2, kSwizzleAMode>(
+                    reinterpret_cast<uint8_t*>(shared_storage.smem_a[0]), 0, 0);
+                b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, UMMA_BLOCK_K / 2, kSwizzleBMode>(
+                    reinterpret_cast<uint8_t*>(shared_storage.smem_b[0]), 0, 0);
+            } else {
+                a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, UMMA_BLOCK_K, kSwizzleAMode>(shared_storage.smem_a[0], 0, 0);
+                b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, UMMA_BLOCK_K, kSwizzleBMode>(shared_storage.smem_b[0], 0, 0);
+            }
             uint32_t a_desc_lo = lane_idx < kNumStages ? a_desc.lo + lane_idx * sizeof(SharedStorage::smem_a[0]) / 16 : 0u;
             uint32_t b_desc_lo = lane_idx < kNumStages ? b_desc.lo + lane_idx * sizeof(SharedStorage::smem_b[0]) / 16 : 0u;
 
@@ -940,19 +1015,44 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             // Issue UMMA
                             #pragma unroll
                             for (uint32_t k = 0; k < UMMA_BLOCK_K / UMMA_K; ++ k) {
-                                // Stream A0.0b/A0.2: under `kUseFp4Acts`, both L1 and
-                                // L2 read A as E2M1, so pick the FP4 idesc (A=E2M1).
-                                const auto runtime_instr_desc = kUseFp4Acts
-                                    ? mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc_fp4, k, k)
-                                    : mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, k, k);
-                                a_desc.lo = mma::sm100::advance_umma_desc_lo<
-                                    cute::UMMA::Major::K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(a_desc_base_lo, umma_k_block_idx * UMMA_BLOCK_K * LOAD_BLOCK_M * sizeof(a_dtype_t), k * UMMA_K);
-                                b_desc.lo = mma::sm100::advance_umma_desc_lo<
-                                    cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, umma_k_block_idx * UMMA_BLOCK_K * LOAD_BLOCK_N * sizeof(b_dtype_t), k * UMMA_K);
-                                ptx::SM100_MMA_MXF8F6F4_2x1SM_SS::fma(
-                                    b_desc, a_desc, accum_stage_idx * UMMA_N,
-                                    k_block_idx > 0 or umma_k_block_idx > 0 or k > 0, runtime_instr_desc,
-                                    kTmemStartColOfSFB, kTmemStartColOfSFA);
+                                if constexpr (kUseMxf4Kind) {
+                                    // Stream A0.5: kind::mxf4 (cta_group::2),
+                                    // UMMA_K=64 so this loop runs 2x per
+                                    // UMMA_BLOCK_K. The SF TMEM address top-2
+                                    // bits encode HALF-WORD offsets {0, 2} for
+                                    // scale_vec::2X (NOT byte offsets {0..3}), so
+                                    // sf_id = k * 2. Dense FP4 smem: byte stride
+                                    // per K-row is UMMA_BLOCK_K/2, so advance on
+                                    // `uint8_t` with `k * UMMA_K / 2` byte step
+                                    // (and the per-umma_k_block byte offset).
+                                    const auto sf_id = k * 2u;
+                                    const auto runtime_instr_desc =
+                                        mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc_fp4, sf_id, sf_id);
+                                    a_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                        cute::UMMA::Major::K, LOAD_BLOCK_M, kSwizzleAMode, uint8_t>(
+                                            a_desc_base_lo, umma_k_block_idx * (UMMA_BLOCK_K / 2) * LOAD_BLOCK_M, k * UMMA_K / 2);
+                                    b_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                        cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleBMode, uint8_t>(
+                                            b_desc_base_lo, umma_k_block_idx * (UMMA_BLOCK_K / 2) * LOAD_BLOCK_N, k * UMMA_K / 2);
+                                    ptx::SM100_MMA_MXF4_2x1SM_SS::fma(
+                                        b_desc, a_desc, accum_stage_idx * UMMA_N,
+                                        k_block_idx > 0 or umma_k_block_idx > 0 or k > 0, runtime_instr_desc,
+                                        kTmemStartColOfSFB, kTmemStartColOfSFA);
+                                } else {
+                                    // Stream A0.0b/A0.2: under `kUseFp4Acts`, both L1 and
+                                    // L2 read A as E2M1, so pick the FP4 idesc (A=E2M1).
+                                    const auto runtime_instr_desc = kUseFp4Acts
+                                        ? mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc_fp4, k, k)
+                                        : mma::sm100::make_runtime_instr_desc_with_sf_id(instr_desc, k, k);
+                                    a_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                        cute::UMMA::Major::K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(a_desc_base_lo, umma_k_block_idx * UMMA_BLOCK_K * LOAD_BLOCK_M * sizeof(a_dtype_t), k * UMMA_K);
+                                    b_desc.lo = mma::sm100::advance_umma_desc_lo<
+                                        cute::UMMA::Major::K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(b_desc_base_lo, umma_k_block_idx * UMMA_BLOCK_K * LOAD_BLOCK_N * sizeof(b_dtype_t), k * UMMA_K);
+                                    ptx::SM100_MMA_MXF8F6F4_2x1SM_SS::fma(
+                                        b_desc, a_desc, accum_stage_idx * UMMA_N,
+                                        k_block_idx > 0 or umma_k_block_idx > 0 or k > 0, runtime_instr_desc,
+                                        kTmemStartColOfSFB, kTmemStartColOfSFA);
+                                }
                             }
                         }
                     }
