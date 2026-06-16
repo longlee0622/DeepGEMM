@@ -66,6 +66,11 @@ template <
     // mainloops); this flag only changes the combine slot's layout +
     // L2 epilogue write-back + combine-reduce read.
     bool kUseFp8Combine = false,
+    // Diagnostic (DG_FAKE_FP4_L1OUT): on the FP8 path, round-trip the L1 SwiGLU
+    // intermediate through MXFP4 (E2M1 + this block's UE8M0 scale) before the FP8
+    // store. Isolates MXFP4 *intermediate* precision E2E without touching dtypes,
+    // TMA, descriptors, or the mainloop. Only meaningful when kUseFp4Acts is false.
+    bool kFakeFp4L1Out = false,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -787,26 +792,14 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                 if (not is_leader_cta)
                     m_idx += scheduler.template get_valid_m<true>() / 2;
 
-                // TMA copy tokens and SFA, then arrive at full barrier
+                // Set the transaction-byte expectation BEFORE issuing the TMA
+                // copies. The `cp.async.bulk.tensor.mbarrier::complete_tx::bytes`
+                // completion decrements the barrier's pending-tx; if the copy
+                // (tiny/fast at degenerate M) fires its complete_tx before
+                // `arrive_and_expect_tx` sets the expectation, the count
+                // underflows and the barrier never reaches zero -> hang. Arming
+                // expect_tx first makes the protocol order-correct.
                 if (cute::elect_one_sync()) {
-                    if constexpr (kUseMxf4Kind) {
-                        // Stream A0.5: dense FP4 smem (`_ALIGN8B`). One
-                        // cluster-multicast TMA call fills the full A stage.
-                        // Bypass `tma::copy` because its `BLOCK_INNER_ATOM =
-                        // kSwizzleMode / sizeof(dtype_t)` math assumes
-                        // >=1-byte elements and would mis-stride sub-byte FP4.
-                        cute::SM100_TMA_2SM_LOAD_2D::copy(
-                            tensor_map_a_ptr,
-                            reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]),
-                            static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL),
-                            reinterpret_cast<uint8_t*>(shared_storage.smem_a[stage_idx]),
-                            k_idx, m_idx);
-                    } else {
-                        tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
-                            tensor_map_a_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_a[stage_idx], k_idx, m_idx, 2);
-                    }
-                    tma::copy<SF_BLOCK_M, 1, 0>(
-                        tensor_map_sfa_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfa[stage_idx], sfa_m_idx, sfa_k_idx, 2);
                     if (is_leader_cta) {
                         // Stream A0.0b: the A-tokens TMA `expect_tx` counts GMEM
                         // transaction bytes. Under `kUseFp4Acts` (non-mxf4) the
@@ -827,6 +820,36 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     } else {
                         shared_storage.full_barriers[stage_idx].arrive(0u);
                     }
+                    if constexpr (kUseMxf4Kind) {
+                        // Stream A0.5 / F2: dense FP4 smem (`_ALIGN8B`, 2 nibbles/byte).
+                        // The A descriptor is kPackedFP4 (K-coord in FP4 ELEMENTS) with a
+                        // `kSwizzleAMode`-byte swizzle, so ONE `SM100_TMA_2SM_LOAD_2D` fills
+                        // exactly one swizzle-atom = `kSwizzleAMode * 2` (== UMMA_BLOCK_K) FP4
+                        // elems in K. When BLOCK_K spans >1 atom (block_k=256 in the degenerate
+                        // <=8.5 config) a single load under-delivers its transaction bytes and
+                        // the full_barrier never completes -> hang. Loop per atom like
+                        // `tma::copy`, but 2-nibble-correct: advance the descriptor K-coord by
+                        // the ELEMENT atom (`* 2`) while the smem dst advances by the BYTE atom.
+                        // (Cannot reuse `tma::copy`: it ties both strides to one
+                        // `BLOCK_INNER_ATOM`, mis-striding sub-byte FP4 — see common/tma_copy.cuh.)
+                        constexpr uint32_t kAAtomElems = kSwizzleAMode * 2;
+                        DG_STATIC_ASSERT(kAAtomElems == UMMA_BLOCK_K, "TMA atom must equal the MMA k-block");
+                        DG_STATIC_ASSERT(BLOCK_K % kAAtomElems == 0, "BLOCK_K must be a whole number of swizzle atoms");
+                        #pragma unroll
+                        for (uint32_t i = 0; i < BLOCK_K / kAAtomElems; ++ i) {
+                            cute::SM100_TMA_2SM_LOAD_2D::copy(
+                                tensor_map_a_ptr,
+                                reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]),
+                                static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL),
+                                reinterpret_cast<uint8_t*>(shared_storage.smem_a[stage_idx]) + i * LOAD_BLOCK_M * kSwizzleAMode,
+                                k_idx + i * kAAtomElems, m_idx);
+                        }
+                    } else {
+                        tma::copy<BLOCK_K, LOAD_BLOCK_M, kSwizzleAMode, a_dtype_t>(
+                            tensor_map_a_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_a[stage_idx], k_idx, m_idx, 2);
+                    }
+                    tma::copy<SF_BLOCK_M, 1, 0>(
+                        tensor_map_sfa_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfa[stage_idx], sfa_m_idx, sfa_k_idx, 2);
                 }
                 __syncwarp();
             }
@@ -861,21 +884,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
 
                 // TMA copy weights with SF
                 if (cute::elect_one_sync()) {
-                    if constexpr (kUseMxf4Kind) {
-                        // Stream A0.5: dense FP4 smem; one cluster-multicast
-                        // TMA call covers the full B stage. See A-side comment.
-                        cute::SM100_TMA_2SM_LOAD_2D::copy(
-                            tensor_map_b_ptr,
-                            reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]),
-                            static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL),
-                            reinterpret_cast<uint8_t*>(shared_storage.smem_b[stage_idx]),
-                            k_idx, n_idx);
-                    } else {
-                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
-                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
-                    }
-                    tma::copy<BLOCK_N, 1, 0>(
-                        tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
+                    // Arm expect_tx before the copies (order-correct; see A-side).
                     if (is_leader_cta) {
                         // Stream A0.5: under mxf4, dense FP4 smem B halves
                         // `sizeof(smem_b[0])` to the per-CTA source bytes, so the
@@ -891,6 +900,30 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     } else {
                         shared_storage.full_barriers[stage_idx].arrive(0u);
                     }
+                    if constexpr (kUseMxf4Kind) {
+                        // Stream A0.5 / F2: dense FP4 weight smem. Same fix as the A-side:
+                        // loop the 2SM dense-FP4 load per swizzle-atom so block_k=256 delivers
+                        // its full transaction bytes (a single load covers only one atom). The
+                        // B MMA reads atom-major at `i * (UMMA_BLOCK_K/2) * LOAD_BLOCK_N` bytes
+                        // (== `i * LOAD_BLOCK_N * kSwizzleBMode`), so the loop fills its layout.
+                        constexpr uint32_t kBAtomElems = kSwizzleBMode * 2;
+                        DG_STATIC_ASSERT(kBAtomElems == UMMA_BLOCK_K, "TMA atom must equal the MMA k-block");
+                        DG_STATIC_ASSERT(BLOCK_K % kBAtomElems == 0, "BLOCK_K must be a whole number of swizzle atoms");
+                        #pragma unroll
+                        for (uint32_t i = 0; i < BLOCK_K / kBAtomElems; ++ i) {
+                            cute::SM100_TMA_2SM_LOAD_2D::copy(
+                                tensor_map_b_ptr,
+                                reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]),
+                                static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL),
+                                reinterpret_cast<uint8_t*>(shared_storage.smem_b[stage_idx]) + i * LOAD_BLOCK_N * kSwizzleBMode,
+                                k_idx + i * kBAtomElems, n_idx);
+                        }
+                    } else {
+                        tma::copy<BLOCK_K, LOAD_BLOCK_N, kSwizzleBMode, b_dtype_t>(
+                            tensor_map_b_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_b[stage_idx], k_idx, n_idx, 2);
+                    }
+                    tma::copy<BLOCK_N, 1, 0>(
+                        tensor_map_sfb_ptr, &shared_storage.full_barriers[stage_idx], shared_storage.smem_sfb[stage_idx], sfb_n_idx, sfb_k_idx, 2);
                 }
                 __syncwarp();
             }
@@ -1233,6 +1266,27 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             shared_storage.amax_reduction[epilogue_warp_idx ^ 1][i * (ATOM_M / 2) + lane_idx % 4];
                         amax_values[i].x = cute::max(amax_values[i].x, wp_amax.x);
                         amax_values[i].y = cute::max(amax_values[i].y, wp_amax.y);
+
+                        // Diagnostic (kFakeFp4L1Out): degrade the intermediate to
+                        // MXFP4 (E2M1 + this block's UE8M0 scale) before the FP8
+                        // store, so the otherwise-FP8 path computes GEMM2 on a
+                        // MXFP4-precision intermediate. Isolates MXFP4-intermediate
+                        // precision E2E. `amax_values[i]` is the full per-32-block amax.
+                        if constexpr (kFakeFp4L1Out) {
+                            float2 e2sf, e2sf_inv;
+                            math::get_e2m1_sf_and_sf_inv(amax_values[i], e2sf, e2sf_inv);
+                            const float e2lut[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+                            auto e2rt = [&](float v, float sfi, float sfv) -> float {
+                                const uint32_t code = math::cvt_pack_f32_to_e2m1x2(v * sfi, 0.0f) & 0xFu;
+                                const float mag = e2lut[code & 0x7u];
+                                return ((code & 0x8u) ? -mag : mag) * sfv;
+                            };
+                            #pragma unroll
+                            for (uint32_t k = 0; k < 2; ++ k) {
+                                swiglu_values[i * 2 + k].x = e2rt(swiglu_values[i * 2 + k].x, e2sf_inv.x, e2sf.x);
+                                swiglu_values[i * 2 + k].y = e2rt(swiglu_values[i * 2 + k].y, e2sf_inv.y, e2sf.y);
+                            }
+                        }
 
                         // Calculate SF (UE8M0 byte; only the finfo divisor differs:
                         // 1/448 for FP8 E4M3, 1/6 for FP4 E2M1).
