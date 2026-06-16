@@ -35,6 +35,7 @@ public:
         uint32_t    hidden;
         uint32_t    num_groups;
         uint32_t    top_k;
+        uint32_t    buf_x_row_stride_bytes;
 
         LaunchArgs launch_args;
     };
@@ -59,7 +60,8 @@ static void __instantiate_kernel() {{
         DG_CUDA_UNIFIED_CHECK(launch_kernel(kernel, config,
             args.x, args.topk_idx, args.topk_weights,
             args.buf_x, args.buf_x_sf, args.buf_topk_idx, args.buf_topk_weights,
-            args.num_tokens, args.padded_max, args.hidden, args.num_groups, args.top_k));
+            args.num_tokens, args.padded_max, args.hidden, args.num_groups, args.top_k,
+            args.buf_x_row_stride_bytes));
     }
 };
 
@@ -163,6 +165,10 @@ static void mega_moe_pre_dispatch(
         .hidden = static_cast<uint32_t>(hidden),
         .num_groups = static_cast<uint32_t>(num_groups),
         .top_k = static_cast<uint32_t>(top_k),
+        // Real per-row byte stride of buf_x (the symm `x` slot is padded to
+        // `hidden` bytes/row even for FP4 -> non-contiguous). Without this the
+        // kernel scatters every row to the wrong offset.
+        .buf_x_row_stride_bytes = static_cast<uint32_t>(buf_x.stride(0) * buf_x.element_size()),
         .launch_args = LaunchArgs(num_total_blocks, num_threads, /*smem_size=*/0,
                                   /*cluster_dim=*/1, /*enable_pdl=*/use_pdl)
     };

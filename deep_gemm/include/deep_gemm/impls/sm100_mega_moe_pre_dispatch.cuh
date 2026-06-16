@@ -70,7 +70,12 @@ __global__ void mega_moe_pre_dispatch_kernel(
     const uint32_t padded_max,
     const uint32_t hidden,
     const uint32_t num_groups,
-    const uint32_t top_k) {
+    const uint32_t top_k,
+    // Row stride (in BYTES) of buf_x. The mega SymmBuffer's `x` slot is padded
+    // to `hidden` bytes/row even for FP4 (which uses only hidden/2), so it is
+    // NOT contiguous; using a hardcoded hidden/2 spacing scatters every row to
+    // the wrong offset. Pass the real stride so strided slots write correctly.
+    const uint32_t buf_x_row_stride_bytes) {
     static_assert(kGroupSize == 32 || kGroupSize == 64 || kGroupSize == 128,
                   "kGroupSize must be 32, 64, or 128");
     constexpr uint32_t kVecElems = 8;  // 16-byte BF16 load per thread
@@ -134,9 +139,9 @@ __global__ void mega_moe_pre_dispatch_kernel(
                 const uint32_t hi = pre_dispatch_e2m1_encode(vals[2 * i + 1] * inv_scale);
                 packed |= ((lo & 0xFu) | ((hi & 0xFu) << 4u)) << (8u * i);
             }
-            auto* row_out = static_cast<uint32_t*>(buf_x) +
-                            static_cast<uint64_t>(token_id) * (hidden / 8u);
-            row_out[tid] = packed;
+            auto* row_base = static_cast<uint8_t*>(buf_x) +
+                             static_cast<uint64_t>(token_id) * buf_x_row_stride_bytes;
+            reinterpret_cast<uint32_t*>(row_base)[tid] = packed;
         } else {
             // 8 BF16 → 4 fp8x2 = 8 FP8 bytes (uint64_t). Output stride per
             // token is `hidden` bytes. Use CUDA's saturating fp8 conversion
@@ -149,9 +154,9 @@ __global__ void mega_moe_pre_dispatch_kernel(
                     __NV_SATFINITE, __NV_E4M3);
                 packed |= static_cast<uint64_t>(fp8x2) << (16u * i);
             }
-            auto* row_out = static_cast<uint64_t*>(buf_x) +
-                            static_cast<uint64_t>(token_id) * (hidden / 8u);
-            row_out[tid] = packed;
+            auto* row_base = static_cast<uint8_t*>(buf_x) +
+                             static_cast<uint64_t>(token_id) * buf_x_row_stride_bytes;
+            reinterpret_cast<uint64_t*>(row_base)[tid] = packed;
         }
 
         // One thread per group writes its UE8M0 exponent byte. Row-major
