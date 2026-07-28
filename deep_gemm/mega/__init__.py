@@ -117,7 +117,9 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
                      recipe: Tuple[int, int, int] = (1, 1, 32),
                      activation: str = 'swiglu',
                      activation_clamp: Optional[float] = None,
-                     fast_math: bool = True):
+                     fast_math: bool = True,
+                     situ_beta: Optional[float] = None,
+                     situ_linear_beta: Optional[float] = None):
     _C.fp8_fp4_mega_moe(
         y,
         l1_weights, l2_weights,
@@ -128,5 +130,6 @@ def fp8_fp4_mega_moe(y: torch.Tensor,
         sym_buffer.num_experts, sym_buffer.num_topk,
         recipe,
         activation, activation_clamp,
-        fast_math
+        fast_math,
+        situ_beta, situ_linear_beta
     )

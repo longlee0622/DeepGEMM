@@ -35,6 +35,9 @@ template <
     uint32_t kNumSMs, uint32_t kNumRanks,
     float kActivationClamp,
     bool kFastMath,
+    bool kUseSiTU,
+    float kSiTUBeta,
+    float kSiTULinearBeta,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
     uint32_t L1_SHAPE_K = kHidden,
     uint32_t L2_SHAPE_N = kHidden,
@@ -70,6 +73,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
     DG_STATIC_ASSERT(kNumNonEpilogueThreads == 128, "Invalid number of MMA non-epilogue threads");
     DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue and combine threads");
     DG_STATIC_ASSERT(kNumExperts % kNumRanks == 0, "Invalid number of experts or ranks");
+    DG_STATIC_ASSERT(not kUseSiTU or (kSiTUBeta > 0 and kSiTULinearBeta > 0), "Invalid SiTU beta");
 
     // Thread indices
     const bool is_leader_cta = cute::block_rank_in_cluster() == 0;
@@ -926,7 +930,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
             uint32_t n_idx = n_block_idx * BLOCK_N;
 
             if (block_phase == sched::BlockPhase::Linear1) {
-                // Unified L1 epilogue: SwiGLU in-place using granularity 8 interleaved weights
+                // Unified L1 epilogue: gated activation in-place using granularity 8 interleaved weights
                 // With `SM100_TMEM_LOAD_16dp256b1x`, gate/up pairs are:
                 float stored_cached_weight = 0;
 
@@ -940,7 +944,7 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                     }
 
                     // Iterate all atoms in the store block
-                    float2 swiglu_values[kNumAtomsPerStore * 2];
+                    float2 activated_values[kNumAtomsPerStore * 2];
                     float2 amax_values[kNumAtomsPerStore];
                     #pragma unroll
                     for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
@@ -988,27 +992,41 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                                 bf16_up = __hmin2(bf16_up, {kActivationClamp, kActivationClamp});
                             }
 
-                            // SwiGLU
-                            auto gate = __bfloat1622float2(bf16_gate);
+                            // SwiGLU or SiTU
+                            const auto raw_gate = __bfloat1622float2(bf16_gate);
                             auto neg_gate_exp = make_float2(
-                                kFastMath ? __expf(-gate.x) : expf(-gate.x),
-                                kFastMath ? __expf(-gate.y) : expf(-gate.y));
+                                kFastMath ? __expf(-raw_gate.x) : expf(-raw_gate.x),
+                                kFastMath ? __expf(-raw_gate.y) : expf(-raw_gate.y));
                             const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
-                            if constexpr (kFastMath) {
+                            auto gate = raw_gate;
+                            auto up = __bfloat1622float2(bf16_up);
+                            if constexpr (kUseSiTU) {
+                                float2 sigmoid;
+                                if constexpr (kFastMath) {
+                                    sigmoid = {math::fast_rcp(denom.x), math::fast_rcp(denom.y)};
+                                } else {
+                                    sigmoid = {1.0f / denom.x, 1.0f / denom.y};
+                                }
+                                gate = __fmul2_rn(sigmoid, {
+                                    kSiTUBeta * tanhf(raw_gate.x / kSiTUBeta),
+                                    kSiTUBeta * tanhf(raw_gate.y / kSiTUBeta)});
+                                up = {
+                                    kSiTULinearBeta * tanhf(up.x / kSiTULinearBeta),
+                                    kSiTULinearBeta * tanhf(up.y / kSiTULinearBeta)};
+                            } else if constexpr (kFastMath) {
                                 gate = __fmul2_rn(gate, {math::fast_rcp(denom.x), math::fast_rcp(denom.y)});
                             } else {
                                 gate = {gate.x / denom.x, gate.y / denom.y};
                             }
-                            const auto up = __bfloat1622float2(bf16_up);
-                            swiglu_values[i * 2 + k] = __fmul2_rn(__fmul2_rn(gate, up), weights);
+                            activated_values[i * 2 + k] = __fmul2_rn(__fmul2_rn(gate, up), weights);
                         }
 
                         // Amax reduction
                         amax_values[i].x = math::warp_reduce<4, true>(
-                            cute::max(cute::abs(swiglu_values[i * 2 + 0].x), cute::abs(swiglu_values[i * 2 + 1].x)),
+                            cute::max(cute::abs(activated_values[i * 2 + 0].x), cute::abs(activated_values[i * 2 + 1].x)),
                             math::ReduceMax<float>());
                         amax_values[i].y = math::warp_reduce<4, true>(
-                            cute::max(cute::abs(swiglu_values[i * 2 + 0].y), cute::abs(swiglu_values[i * 2 + 1].y)),
+                            cute::max(cute::abs(activated_values[i * 2 + 0].y), cute::abs(activated_values[i * 2 + 1].y)),
                             math::ReduceMax<float>());
                         if (lane_idx < 4)
                             shared_storage.amax_reduction[epilogue_warp_idx][i * (ATOM_M / 2) + lane_idx] = amax_values[i];
@@ -1035,8 +1053,8 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                         math::get_e4m3_sf_and_sf_inv(amax_values[i], sf, sf_inv);
 
                         // Cast
-                        const float2 upper = __fmul2_rn(swiglu_values[i * 2 + 0], sf_inv);
-                        const float2 lower = __fmul2_rn(swiglu_values[i * 2 + 1], sf_inv);
+                        const float2 upper = __fmul2_rn(activated_values[i * 2 + 0], sf_inv);
+                        const float2 lower = __fmul2_rn(activated_values[i * 2 + 1], sf_inv);
                         const auto fp8x4_values = __nv_fp8x4_e4m3(make_float4(upper.x, upper.y, lower.x, lower.y));
 
                         // STSM

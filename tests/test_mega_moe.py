@@ -53,7 +53,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     buffer = deep_gemm.get_symm_buffer_for_mega_moe(
         group, num_experts,
         num_max_tokens_per_rank, num_topk,
-        hidden, intermediate_hidden
+        hidden, intermediate_hidden,
+        activation=args.activation
     )
 
     # Cast weights into FP4
@@ -108,8 +109,11 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
             y=y, l1_weights=transformed_l1_weights, l2_weights=transformed_l2_weights,
             sym_buffer=buffer,
             cumulative_local_expert_recv_stats=cumulative_local_expert_recv_stats_fused,
-            activation_clamp=args.activation_clamp,
-            fast_math=bool(args.fast_math))
+            activation=args.activation,
+            activation_clamp=args.activation_clamp if args.activation == 'swiglu' else None,
+            fast_math=bool(args.fast_math),
+            situ_beta=args.situ_beta if args.activation == 'situ' else None,
+            situ_linear_beta=args.situ_linear_beta if args.activation == 'situ' else None)
         deep_gemm.fp8_fp4_mega_moe(**kernel_kwargs)
         return y, cumulative_local_expert_recv_stats_fused
 
@@ -119,6 +123,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     dist_print(f' > Intermediate: {intermediate_hidden}', once_in_node=True)
     dist_print(f' > Experts: {num_topk}/{num_experts}', once_in_node=True)
     dist_print(f' > Buffer: {buffer.buffer.nbytes / 2 ** 30:.3f} GiB', once_in_node=True)
+    dist_print(f' > Activation: {args.activation}', once_in_node=True)
     dist_print(once_in_node=True)
 
     # Only do NCU profiling
@@ -136,6 +141,8 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
 
     # Non-overlapped baseline: EP dispatch + GEMM + EP combine
     deep_ep, tilelang_ops, tilelang_bench, is_legacy_loaded = import_baseline()
+    # The legacy TileLang baseline only implements SwiGLU.
+    is_legacy_loaded = is_legacy_loaded and args.activation == 'swiglu'
     alignment = deep_gemm.get_theoretical_mk_alignment_for_contiguous_layout()
     deep_gemm.set_mk_alignment_for_contiguous_layout(alignment)
     ep_buffer = deep_ep.ElasticBuffer(
@@ -186,7 +193,7 @@ def test(local_rank: int, num_local_ranks: int, args: argparse.Namespace):
     # Check correctness (must be bitwise identical)
     num_correctness_tests = 1 if args.num_correctness_tests is None else args.num_correctness_tests
     # noinspection PyBroadException
-    if is_legacy_loaded and num_correctness_tests > 0:
+    if is_legacy_loaded and args.activation == 'swiglu' and num_correctness_tests > 0:
         dist_print('Running correctness tests:', once_in_node=True)
         for i in range(num_correctness_tests):
             create_inputs()
@@ -272,6 +279,10 @@ if __name__ == '__main__':
     parser.add_argument('--num-topk', type=int, default=6, help='Number of expert selections')
     parser.add_argument('--masked-ratio', type=float, default=0.0, help='Mask some expert selections')
     parser.add_argument('--fast-math', type=int, default=1, help='Enable fast math (0 or 1, default: 1)')
+    parser.add_argument('--activation', choices=('swiglu', 'situ'), default='swiglu', help='Gated activation')
+
+    parser.add_argument('--situ-beta', type=float, default=4.0, help='SiTU gate tanh beta')
+    parser.add_argument('--situ-linear-beta', type=float, default=25.0, help='SiTU linear tanh beta')
 
     # Test settings
     parser.add_argument('--num-correctness-tests', type=int, default=None, help='Pressure test')
