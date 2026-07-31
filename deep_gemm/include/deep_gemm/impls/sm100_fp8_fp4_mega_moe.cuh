@@ -1069,18 +1069,24 @@ sm100_fp8_fp4_mega_moe_impl(void* y,
                             auto gate = raw_gate;
                             auto up = __bfloat1622float2(bf16_up);
                             if constexpr (kUseSiTU) {
+                                constexpr float kInvSiTUBeta = 1.0f / kSiTUBeta;
+                                constexpr float kInvSiTULinearBeta = 1.0f / kSiTULinearBeta;
                                 float2 sigmoid;
                                 if constexpr (kFastMath) {
                                     sigmoid = {math::fast_rcp(denom.x), math::fast_rcp(denom.y)};
                                 } else {
                                     sigmoid = {1.0f / denom.x, 1.0f / denom.y};
                                 }
+                                const auto scaled_gate = __fmul2_rn(
+                                    raw_gate, {kInvSiTUBeta, kInvSiTUBeta});
+                                const auto scaled_up = __fmul2_rn(
+                                    up, {kInvSiTULinearBeta, kInvSiTULinearBeta});
                                 gate = __fmul2_rn(sigmoid, {
-                                    kSiTUBeta * tanhf(raw_gate.x / kSiTUBeta),
-                                    kSiTUBeta * tanhf(raw_gate.y / kSiTUBeta)});
+                                    kSiTUBeta * tanhf(scaled_gate.x),
+                                    kSiTUBeta * tanhf(scaled_gate.y)});
                                 up = {
-                                    kSiTULinearBeta * tanhf(up.x / kSiTULinearBeta),
-                                    kSiTULinearBeta * tanhf(up.y / kSiTULinearBeta)};
+                                    kSiTULinearBeta * tanhf(scaled_up.x),
+                                    kSiTULinearBeta * tanhf(scaled_up.y)};
                             } else if constexpr (kFastMath) {
                                 gate = __fmul2_rn(gate, {math::fast_rcp(denom.x), math::fast_rcp(denom.y)});
                             } else {
